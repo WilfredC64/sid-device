@@ -14,7 +14,7 @@ rust-version = "1.90"
 tauri-build = { version = "2.7.6", features = [] }
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 app_dirs2 = "2.5.5"
 async-broadcast = "0.7.2"
 atomicring = "1.2.9"
