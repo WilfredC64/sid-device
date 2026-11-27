@@ -26,15 +26,24 @@ const tauriConf = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
 const version = tauriConf.version;
 const productName = tauriConf.productName;
 
+// Bundle dirs keep artifacts of earlier builds, so pick the one matching the current version
+// (Tauri names them <productName>_<version>_<arch>.<ext>).
+function findBundle(bundleDir, extension) {
+    const prefix = `${productName}_${version}_`;
+    return existsSync(bundleDir)
+        ? readdirSync(bundleDir).find(f => f.startsWith(prefix) && f.endsWith(extension))
+        : undefined;
+}
+
 if (process.platform === "win32") {
     copyToDist(`src-tauri/target/release/bundle/nsis/sid-device_${version}_x64-setup.exe`, "NSIS installer");
 } else if (process.platform === "darwin") {
     const appPath = `src-tauri/target/release/bundle/macos/${productName}.app`;
     const bundleDmgDir = "src-tauri/target/release/bundle/dmg";
-    const originalDmgName = existsSync(bundleDmgDir) ? readdirSync(bundleDmgDir).find(f => f.endsWith(".dmg")) : undefined;
+    const originalDmgName = findBundle(bundleDmgDir, ".dmg");
 
     if (!originalDmgName) {
-        console.error(`No .dmg found in ${bundleDmgDir}. Make sure "dmg" is included in the bundle targets.`);
+        console.error(`No .dmg for version ${version} found in ${bundleDmgDir}. Make sure "dmg" is included in the bundle targets.`);
         process.exit(1);
     }
 
@@ -75,10 +84,10 @@ if (process.platform === "win32") {
     }
 } else if (process.platform === "linux") {
     const bundleDebDir = "src-tauri/target/release/bundle/deb";
-    const debName = existsSync(bundleDebDir) ? readdirSync(bundleDebDir).find(f => f.endsWith(".deb")) : undefined;
+    const debName = findBundle(bundleDebDir, ".deb");
 
     if (!debName) {
-        console.error(`No .deb found in ${bundleDebDir}. Make sure "deb" is included in the bundle targets.`);
+        console.error(`No .deb for version ${version} found in ${bundleDebDir}. Make sure "deb" is included in the bundle targets.`);
         process.exit(1);
     }
 
