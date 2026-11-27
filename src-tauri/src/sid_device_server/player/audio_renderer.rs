@@ -14,7 +14,7 @@ use crossbeam_channel::{Sender, Receiver, bounded};
 use resid::{chip_model, sampling_method};
 use thread_priority::{set_current_thread_priority, ThreadPriority};
 use crate::utils::audio::get_device_display_name;
-use super::playback_engine::{EmulationState, PAL_CLOCK, process_player_command, try_fill_audio_buffer, try_render_batch};
+use super::playback_engine::{EmulationState, MAX_VOLUME, PAL_CLOCK, process_player_command, try_fill_audio_buffer, try_render_batch};
 
 pub static AUDIO_ERROR: AtomicBool = AtomicBool::new(false);
 
@@ -79,8 +79,7 @@ pub struct Config {
     pub clock: u32,
     pub sid_count: i32,
     pub chip_models: Vec<chip_model>,
-    pub positions_left: Vec<i32>,
-    pub positions_right: Vec<i32>,
+    pub channel_volumes: Vec<(i32, i32)>,
     pub digiboost: bool,
     pub filter_bias_6581: f64,
     pub fm_opl_enabled: bool,
@@ -377,8 +376,7 @@ impl AudioRenderer {
             clock: PAL_CLOCK,
             sid_count: 1,
             chip_models: vec![chip_model::MOS6581],
-            positions_left: vec![0],
-            positions_right: vec![0],
+            channel_volumes: vec![(MAX_VOLUME, MAX_VOLUME)],
             digiboost: false,
             filter_bias_6581: DEFAULT_FILTER_BIAS_6581,
             fm_opl_enabled: false,

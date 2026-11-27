@@ -15,6 +15,9 @@ use super::sid_emulation::SidEmulation;
 pub(super) const PAL_CLOCK: u32 = 985_248;
 const NTSC_CLOCK: u32 = 1_022_727;
 
+const MAX_POSITION: i32 = 100;
+pub(super) const MAX_VOLUME: i32 = 100;
+
 const OUTPUT_CHANNELS: usize = 2;
 
 const AUDIO_STREAM_LIMIT_IN_MILLIS: usize = 100;
@@ -161,17 +164,11 @@ impl EmulationState {
         self.mix_right.clear();
         self.mix_right.resize(sample_count, 0);
 
-        let sid_count = config.sid_count as usize;
-        for index in 0..sid_count {
-            let (position_left, position_right) = if sid_count == 1 {
-                (100, 100)
-            } else {
-                (config.positions_left[index], config.positions_right[index])
-            };
+        for (index, &(volume_left, volume_right)) in config.channel_volumes.iter().enumerate() {
             let samples = self.sids.samples(index);
             for ((left, right), &sample) in self.mix_left.iter_mut().zip(self.mix_right.iter_mut()).zip(samples) {
-                *left += sample as i32 * position_left / 100;
-                *right += sample as i32 * position_right / 100;
+                *left += sample as i32 * volume_left / 100;
+                *right += sample as i32 * volume_right / 100;
             }
         }
 
@@ -218,8 +215,7 @@ pub(super) fn process_player_command(
             let count = param.unwrap() as usize;
             config.sid_count = count as i32;
             config.chip_models = vec![config.chip_models[0].clone(); count];
-            config.positions_left = vec![0; count];
-            config.positions_right = vec![0; count];
+            config.channel_volumes = vec![(MAX_VOLUME, MAX_VOLUME); count];
             state.request_config(PendingConfig::FullReset);
         }
         PlayerCommand::SetPosition => {
@@ -227,8 +223,7 @@ pub(super) fn process_player_command(
                 let position = ((param & 0xff) as i8) as i32;
                 let sid_number = param >> 8;
                 if sid_number >= 0 && sid_number < config.sid_count {
-                    config.positions_left[sid_number as usize] = if position <= 0 { 100 } else { 100 - position };
-                    config.positions_right[sid_number as usize] = if position >= 0 { 100 } else { 100 + position };
+                    config.channel_volumes[sid_number as usize] = position_to_volumes(position);
                 }
             }
         }
@@ -263,6 +258,13 @@ pub(super) fn process_player_command(
         PlayerCommand::Reset => state.request_config(PendingConfig::FullReset),
         PlayerCommand::Read => {}
     }
+}
+
+fn position_to_volumes(position: i32) -> (i32, i32) {
+    let position = position.clamp(-MAX_POSITION, MAX_POSITION);
+    let left = if position <= 0 { MAX_VOLUME } else { MAX_VOLUME - position };
+    let right = if position >= 0 { MAX_VOLUME } else { MAX_VOLUME + position };
+    (left, right)
 }
 
 #[inline]
