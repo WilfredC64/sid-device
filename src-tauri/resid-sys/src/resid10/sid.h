@@ -155,6 +155,7 @@ public:
   int sample_index;
   short sample_prev, sample_now;
   int fir_N;
+  int fir_trim; // Zero taps skipped at each end of every FIR table.
   int fir_RES;
   double fir_beta;
   double fir_f_cycles_per_sample;

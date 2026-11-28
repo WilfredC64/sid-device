@@ -28,7 +28,11 @@
 #include <cmath>
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#include <emmintrin.h>
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+// SSE2 is the x86 baseline; AVX2 is selected at runtime when available.
 #define RESID_FIR_SSE2 1
 #endif
 
@@ -57,37 +61,213 @@ inline short clip(int input)
 #define RESID_FIR_NOINLINE
 #endif
 
-// Convolution of the sample ring buffer with a FIR table.
-static RESID_FIR_NOINLINE int fir_convolve(const short* samples, const short* coefficients, int n)
+// ----------------------------------------------------------------------------
+// FIR convolution kernels.
+//
+// fir_convolve2() convolves the same samples with two adjacent FIR tables in
+// one pass, sharing the sample loads.
+// All kernels accumulate in 32 bits with wraparound, bit identical to the
+// scalar code.
+// ----------------------------------------------------------------------------
+#if defined(RESID_FIR_SSE2)
+
+#if defined(__GNUC__) || defined(__clang__)
+#define RESID_FIR_TARGET_AVX2 __attribute__((target("avx2")))
+#define RESID_FIR_TARGET_XSAVE __attribute__((target("xsave")))
+#else
+#define RESID_FIR_TARGET_AVX2
+#define RESID_FIR_TARGET_XSAVE
+#endif
+
+#if defined(_MSC_VER)
+static RESID_FIR_TARGET_XSAVE bool cpu_has_avx2()
 {
-#ifdef RESID_FIR_SSE2
+  int regs[4];
+  __cpuid(regs, 0);
+  if (regs[0] < 7) {
+    return false;
+  }
+  // The OS must support XSAVE and save the YMM state.
+  const int osxsave_and_avx = (1 << 27) | (1 << 28);
+  __cpuid(regs, 1);
+  if ((regs[2] & osxsave_and_avx) != osxsave_and_avx || (_xgetbv(0) & 6) != 6) {
+    return false;
+  }
+  __cpuidex(regs, 7, 0);
+  return (regs[1] & (1 << 5)) != 0;
+}
+#else
+static bool cpu_has_avx2()
+{
+  __builtin_cpu_init();
+  return __builtin_cpu_supports("avx2") != 0;
+}
+#endif
+
+static const bool fir_use_avx2 = cpu_has_avx2();
+
+static inline int fir_hsum_sse2(__m128i acc)
+{
+  acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0x4e));
+  acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0xb1));
+  return _mm_cvtsi128_si32(acc);
+}
+
+static inline __m128i fir_madd_sse2(const short* samples, const short* coefficients)
+{
+  return _mm_madd_epi16(_mm_loadu_si128((const __m128i*)samples),
+                        _mm_loadu_si128((const __m128i*)coefficients));
+}
+
+static RESID_FIR_NOINLINE int fir_convolve_sse2(const short* samples, const short* coefficients, int n)
+{
   __m128i acc0 = _mm_setzero_si128();
   __m128i acc1 = _mm_setzero_si128();
   int j = 0;
   for (; j + 16 <= n; j += 16) {
-    acc0 = _mm_add_epi32(acc0, _mm_madd_epi16(
-      _mm_loadu_si128((const __m128i*)(samples + j)),
-      _mm_loadu_si128((const __m128i*)(coefficients + j))));
-    acc1 = _mm_add_epi32(acc1, _mm_madd_epi16(
-      _mm_loadu_si128((const __m128i*)(samples + j + 8)),
-      _mm_loadu_si128((const __m128i*)(coefficients + j + 8))));
+    acc0 = _mm_add_epi32(acc0, fir_madd_sse2(samples + j, coefficients + j));
+    acc1 = _mm_add_epi32(acc1, fir_madd_sse2(samples + j + 8, coefficients + j + 8));
   }
-  acc0 = _mm_add_epi32(acc0, acc1);
-  acc0 = _mm_add_epi32(acc0, _mm_shuffle_epi32(acc0, 0x4e));
-  acc0 = _mm_add_epi32(acc0, _mm_shuffle_epi32(acc0, 0xb1));
-  unsigned v = (unsigned)_mm_cvtsi128_si32(acc0);
+  unsigned v = (unsigned)fir_hsum_sse2(_mm_add_epi32(acc0, acc1));
   for (; j < n; j++) {
     v += (unsigned)(samples[j]*coefficients[j]);
   }
   return (int)v;
+}
+
+static RESID_FIR_NOINLINE void fir_convolve2_sse2(const short* samples, const short* coefficients1,
+  const short* coefficients2, int n, int& v1, int& v2)
+{
+  __m128i acc10 = _mm_setzero_si128();
+  __m128i acc11 = _mm_setzero_si128();
+  __m128i acc20 = _mm_setzero_si128();
+  __m128i acc21 = _mm_setzero_si128();
+  int j = 0;
+  for (; j + 16 <= n; j += 16) {
+    __m128i s0 = _mm_loadu_si128((const __m128i*)(samples + j));
+    __m128i s1 = _mm_loadu_si128((const __m128i*)(samples + j + 8));
+    acc10 = _mm_add_epi32(acc10, _mm_madd_epi16(s0, _mm_loadu_si128((const __m128i*)(coefficients1 + j))));
+    acc11 = _mm_add_epi32(acc11, _mm_madd_epi16(s1, _mm_loadu_si128((const __m128i*)(coefficients1 + j + 8))));
+    acc20 = _mm_add_epi32(acc20, _mm_madd_epi16(s0, _mm_loadu_si128((const __m128i*)(coefficients2 + j))));
+    acc21 = _mm_add_epi32(acc21, _mm_madd_epi16(s1, _mm_loadu_si128((const __m128i*)(coefficients2 + j + 8))));
+  }
+  unsigned u1 = (unsigned)fir_hsum_sse2(_mm_add_epi32(acc10, acc11));
+  unsigned u2 = (unsigned)fir_hsum_sse2(_mm_add_epi32(acc20, acc21));
+  for (; j < n; j++) {
+    u1 += (unsigned)(samples[j]*coefficients1[j]);
+    u2 += (unsigned)(samples[j]*coefficients2[j]);
+  }
+  v1 = (int)u1;
+  v2 = (int)u2;
+}
+
+static inline RESID_FIR_TARGET_AVX2 int fir_hsum_avx2(__m256i acc)
+{
+  return fir_hsum_sse2(_mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1)));
+}
+
+static inline RESID_FIR_TARGET_AVX2 __m256i fir_madd_avx2(const short* samples, const short* coefficients)
+{
+  return _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*)samples),
+                           _mm256_loadu_si256((const __m256i*)coefficients));
+}
+
+static RESID_FIR_NOINLINE RESID_FIR_TARGET_AVX2 int fir_convolve_avx2(const short* samples,
+  const short* coefficients, int n)
+{
+  __m256i acc0 = _mm256_setzero_si256();
+  __m256i acc1 = _mm256_setzero_si256();
+  int j = 0;
+  for (; j + 32 <= n; j += 32) {
+    acc0 = _mm256_add_epi32(acc0, fir_madd_avx2(samples + j, coefficients + j));
+    acc1 = _mm256_add_epi32(acc1, fir_madd_avx2(samples + j + 16, coefficients + j + 16));
+  }
+  if (j + 16 <= n) {
+    acc0 = _mm256_add_epi32(acc0, fir_madd_avx2(samples + j, coefficients + j));
+    j += 16;
+  }
+  unsigned v = (unsigned)fir_hsum_avx2(_mm256_add_epi32(acc0, acc1));
+  for (; j < n; j++) {
+    v += (unsigned)(samples[j]*coefficients[j]);
+  }
+  return (int)v;
+}
+
+static RESID_FIR_NOINLINE RESID_FIR_TARGET_AVX2 void fir_convolve2_avx2(const short* samples,
+  const short* coefficients1, const short* coefficients2, int n, int& v1, int& v2)
+{
+  __m256i acc10 = _mm256_setzero_si256();
+  __m256i acc11 = _mm256_setzero_si256();
+  __m256i acc20 = _mm256_setzero_si256();
+  __m256i acc21 = _mm256_setzero_si256();
+  int j = 0;
+  for (; j + 32 <= n; j += 32) {
+    __m256i s0 = _mm256_loadu_si256((const __m256i*)(samples + j));
+    __m256i s1 = _mm256_loadu_si256((const __m256i*)(samples + j + 16));
+    acc10 = _mm256_add_epi32(acc10, _mm256_madd_epi16(s0, _mm256_loadu_si256((const __m256i*)(coefficients1 + j))));
+    acc11 = _mm256_add_epi32(acc11, _mm256_madd_epi16(s1, _mm256_loadu_si256((const __m256i*)(coefficients1 + j + 16))));
+    acc20 = _mm256_add_epi32(acc20, _mm256_madd_epi16(s0, _mm256_loadu_si256((const __m256i*)(coefficients2 + j))));
+    acc21 = _mm256_add_epi32(acc21, _mm256_madd_epi16(s1, _mm256_loadu_si256((const __m256i*)(coefficients2 + j + 16))));
+  }
+  if (j + 16 <= n) {
+    __m256i s0 = _mm256_loadu_si256((const __m256i*)(samples + j));
+    acc10 = _mm256_add_epi32(acc10, _mm256_madd_epi16(s0, _mm256_loadu_si256((const __m256i*)(coefficients1 + j))));
+    acc20 = _mm256_add_epi32(acc20, _mm256_madd_epi16(s0, _mm256_loadu_si256((const __m256i*)(coefficients2 + j))));
+    j += 16;
+  }
+  unsigned u1 = (unsigned)fir_hsum_avx2(_mm256_add_epi32(acc10, acc11));
+  unsigned u2 = (unsigned)fir_hsum_avx2(_mm256_add_epi32(acc20, acc21));
+  for (; j < n; j++) {
+    u1 += (unsigned)(samples[j]*coefficients1[j]);
+    u2 += (unsigned)(samples[j]*coefficients2[j]);
+  }
+  v1 = (int)u1;
+  v2 = (int)u2;
+}
+
+static inline int fir_convolve(const short* samples, const short* coefficients, int n)
+{
+  return fir_use_avx2 ?
+    fir_convolve_avx2(samples, coefficients, n) :
+    fir_convolve_sse2(samples, coefficients, n);
+}
+
+static inline void fir_convolve2(const short* samples, const short* coefficients1,
+  const short* coefficients2, int n, int& v1, int& v2)
+{
+  if (fir_use_avx2) {
+    fir_convolve2_avx2(samples, coefficients1, coefficients2, n, v1, v2);
+  } else {
+    fir_convolve2_sse2(samples, coefficients1, coefficients2, n, v1, v2);
+  }
+}
+
 #else
+
+// Compilers auto-vectorize these loops (e.g. to NEON on ARM64).
+static int fir_convolve(const short* samples, const short* coefficients, int n)
+{
   unsigned v = 0;
   for (int j = 0; j < n; j++) {
     v += (unsigned)(samples[j]*coefficients[j]);
   }
   return (int)v;
-#endif
 }
+
+static void fir_convolve2(const short* samples, const short* coefficients1,
+  const short* coefficients2, int n, int& v1, int& v2)
+{
+  unsigned u1 = 0;
+  unsigned u2 = 0;
+  for (int j = 0; j < n; j++) {
+    u1 += (unsigned)(samples[j]*coefficients1[j]);
+    u2 += (unsigned)(samples[j]*coefficients2[j]);
+  }
+  v1 = (int)u1;
+  v2 = (int)u2;
+}
+
+#endif
 
 // ----------------------------------------------------------------------------
 // Constructor.
@@ -98,6 +278,7 @@ SID::SID()
   sample = 0;
   fir = 0;
   fir_N = 0;
+  fir_trim = 0;
   fir_RES = 0;
   fir_beta = 0;
   fir_f_cycles_per_sample = 0;
@@ -678,8 +859,8 @@ bool SID::set_sampling_parameters(double clock_freq, sampling_method method,
   delete[] fir;
   fir = new short[fir_N*fir_RES];
 
-  // Calculate fir_RES FIR tables for linear interpolation.
-  for (int i = 0; i < fir_RES; i++) {
+  // Calculate the first half of the FIR phases, the second half is mirrored.
+  for (int i = 0; i <= fir_RES/2; i++) {
     int fir_offset = i*fir_N + fir_N/2;
     double j_offset = double(i)/fir_RES;
     // Calculate FIR table. This is the sinc function, weighted by the
@@ -693,6 +874,28 @@ bool SID::set_sampling_parameters(double clock_freq, sampling_method method,
       double val = (1 << FIR_SHIFT)*filter_scale*f_samples_per_cycle*wc/pi*sincwt*Kaiser;
       fir[fir_offset + j] = (short)round(val);
     }
+  }
+
+  for (int i = 1; i < fir_RES - i; i++) {
+    const short* src = fir + i*fir_N;
+    short* dst = fir + (fir_RES - i)*fir_N;
+    // Phase fir_RES - i is phase i reversed and shifted by one tap.
+    // Tap 0 lies outside the Kaiser window, so it is zero.
+    dst[0] = 0;
+    for (int k = 1; k < fir_N; k++) {
+      dst[k] = src[fir_N - k];
+    }
+  }
+
+  // Only skip taps that rounded to zero at both ends in every phase.
+  fir_trim = fir_N/2;
+  for (int i = 0; i < fir_RES && fir_trim > 0; i++) {
+    const short* row = fir + i*fir_N;
+    int k = 0;
+    while (k < fir_trim && row[k] == 0 && row[fir_N - 1 - k] == 0) {
+      ++k;
+    }
+    fir_trim = k;
   }
 
   return true;
@@ -953,6 +1156,7 @@ int SID::clock_interpolate(cycle_count& delta_t, short* buf, int n, int interlea
 // ----------------------------------------------------------------------------
 int SID::clock_resample(cycle_count& delta_t, short* buf, int n, int interleave)
 {
+  const int tap_count = fir_N - 2*fir_trim;
   int s;
 
   for (s = 0; s < n; s++) {
@@ -978,22 +1182,21 @@ int SID::clock_resample(cycle_count& delta_t, short* buf, int n, int interleave)
 
     int fir_offset = sample_offset*fir_RES >> FIXP_SHIFT;
     int fir_offset_rmd = sample_offset*fir_RES & FIXP_MASK;
-    short* fir_start = fir + fir_offset*fir_N;
-    short* sample_start = sample + sample_index - fir_N - 1 + RINGSIZE;
+    const short* fir_start = fir + fir_offset*fir_N + fir_trim;
+    const short* sample_start = sample + (RINGSIZE + sample_index - fir_N - 1 + fir_trim);
 
-    // Convolution with filter impulse response.
-    int v1 = fir_convolve(sample_start, fir_start, fir_N);
-
-    // Use next FIR table, wrap around to first FIR table using
-    // next sample.
-    if (unlikely(++fir_offset == fir_RES)) {
-      fir_offset = 0;
-      ++sample_start;
+    // Convolution with filter impulse response, using this and the next
+    // FIR table.
+    int v1, v2;
+    if (likely(fir_offset + 1 < fir_RES)) {
+      // Both FIR tables apply to the same samples.
+      fir_convolve2(sample_start, fir_start, fir_start + fir_N, tap_count, v1, v2);
     }
-    fir_start = fir + fir_offset*fir_N;
-
-    // Convolution with filter impulse response.
-    int v2 = fir_convolve(sample_start, fir_start, fir_N);
+    else {
+      // Wrap around to first FIR table using next sample.
+      v1 = fir_convolve(sample_start, fir_start, tap_count);
+      v2 = fir_convolve(sample_start + 1, fir + fir_trim, tap_count);
+    }
 
     // Linear interpolation.
     // fir_offset_rmd is equal for all samples, it can thus be factorized out:
@@ -1014,6 +1217,7 @@ int SID::clock_resample(cycle_count& delta_t, short* buf, int n, int interleave)
 // ----------------------------------------------------------------------------
 int SID::clock_resample_fastmem(cycle_count& delta_t, short* buf, int n, int interleave)
 {
+  const int tap_count = fir_N - 2*fir_trim;
   int s;
 
   for (s = 0; s < n; s++) {
@@ -1038,11 +1242,11 @@ int SID::clock_resample_fastmem(cycle_count& delta_t, short* buf, int n, int int
     sample_offset = next_sample_offset & FIXP_MASK;
 
     int fir_offset = sample_offset*fir_RES >> FIXP_SHIFT;
-    short* fir_start = fir + fir_offset*fir_N;
-    short* sample_start = sample + sample_index - fir_N + RINGSIZE;
+    const short* fir_start = fir + fir_offset*fir_N + fir_trim;
+    const short* sample_start = sample + (RINGSIZE + sample_index - fir_N + fir_trim);
 
     // Convolution with filter impulse response.
-    int v = fir_convolve(sample_start, fir_start, fir_N);
+    int v = fir_convolve(sample_start, fir_start, tap_count);
 
     v >>= FIR_SHIFT;
 
