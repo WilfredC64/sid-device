@@ -1,14 +1,20 @@
 // Copyright (C) 2026 Wilfred Bos
 // Licensed under the GNU GPL v3 license. See the LICENSE file for the terms and conditions.
 
+use std::time::Instant;
+
 use resid::{Sid, chip_model, sampling_method};
 use thread_priority::{ThreadPriority, set_current_thread_priority};
 
 use super::audio_renderer::{Config, SidWrite};
 
 const SCRATCH_SAMPLES: usize = 8_192;
-const MAX_SIDS_PER_THREAD: usize = 2;
 const PARALLEL_MIN_CYCLES: u32 = 2_000;
+
+/// Share of a batch's real time that rendering may take before the chips are split over more threads.
+const MAX_RENDER_LOAD: f64 = 0.7;
+/// Two groups are merged when the projected load stays below this share of real time.
+const MERGE_RENDER_LOAD: f64 = 0.5;
 
 const VOICE_MASK_DEFAULT: u32 = 0x07;
 const VOICE_MASK_DIGIBOOST: u32 = 0x0f;
@@ -25,7 +31,7 @@ struct Chip {
 
 struct ParallelRenderer {
     pool: rayon::ThreadPool,
-    group_size: usize,
+    groups: usize,
 }
 
 pub(super) struct SidEmulation {
@@ -48,22 +54,21 @@ impl SidEmulation {
     }
 
     fn configure_parallel(&mut self, sid_count: usize) {
-        let groups = sid_count.div_ceil(MAX_SIDS_PER_THREAD).min(self.max_threads);
+        let groups = sid_count.min(self.max_threads);
 
         if groups <= 1 {
             self.parallel = None;
             return;
         }
 
-        let group_size = sid_count.div_ceil(groups);
-
         // The calling thread renders one group itself, so the pool needs one worker less.
         let workers = groups - 1;
 
+        // Start with all groups; rendering measures the load and merges groups when fewer threads suffice.
         if let Some(parallel) = &mut self.parallel
             && parallel.pool.current_num_threads() == workers
         {
-            parallel.group_size = group_size;
+            parallel.groups = groups;
             return;
         }
 
@@ -75,7 +80,7 @@ impl SidEmulation {
             })
             .build()
         {
-            Ok(pool) => Some(ParallelRenderer { pool, group_size }),
+            Ok(pool) => Some(ParallelRenderer { pool, groups }),
             Err(error) => {
                 println!("Cannot create SID render pool: {error}; using sequential rendering");
                 None
@@ -141,19 +146,12 @@ impl SidEmulation {
     }
 
     pub(super) fn render(&mut self, events: &[SidWrite], total_cycles: u32) {
-        match &self.parallel {
+        match &mut self.parallel {
             Some(parallel) if total_cycles >= PARALLEL_MIN_CYCLES => {
-                let mut groups = self.chips.chunks_mut(parallel.group_size);
-                let first = groups.next();
-                parallel.pool.in_place_scope(|scope| {
-                    for chips in groups {
-                        scope.spawn(move |_| render_group(chips, events));
-                    }
-                    // The calling thread does its share instead of idling while it waits.
-                    if let Some(chips) = first {
-                        render_group(chips, events);
-                    }
-                });
+                let start = Instant::now();
+                parallel.render(&mut self.chips, events);
+                let load = start.elapsed().as_secs_f64() * f64::from(self.clock) / f64::from(total_cycles);
+                parallel.adapt_groups(load, self.chips.len());
             }
             _ => render_group(&mut self.chips, events),
         }
@@ -179,6 +177,43 @@ impl SidEmulation {
 fn render_group(chips: &mut [Chip], events: &[SidWrite]) {
     for chip in chips {
         chip.render(events);
+    }
+}
+
+impl ParallelRenderer {
+    fn render(&self, chips: &mut [Chip], events: &[SidWrite]) {
+        if self.groups <= 1 {
+            render_group(chips, events);
+            return;
+        }
+
+        let mut groups = chips.chunks_mut(chips.len().div_ceil(self.groups));
+        let first = groups.next();
+        self.pool.in_place_scope(|scope| {
+            for chips in groups {
+                scope.spawn(move |_| render_group(chips, events));
+            }
+            // The calling thread does its share instead of idling while it waits.
+            if let Some(chips) = first {
+                render_group(chips, events);
+            }
+        });
+    }
+
+    /// Uses as few threads as the measured load allows: every woken thread runs cold after idling
+    /// between batches, which costs more CPU time than the hand-off itself.
+    fn adapt_groups(&mut self, load: f64, chip_count: usize) {
+        let load_per_chip = load / chip_count.div_ceil(self.groups) as f64;
+
+        if load > MAX_RENDER_LOAD {
+            let chips_per_group = ((MAX_RENDER_LOAD / load_per_chip) as usize).max(1);
+            self.groups = chip_count.div_ceil(chips_per_group).min(self.pool.current_num_threads() + 1);
+        } else if self.groups > 1 {
+            let merged_load = load_per_chip * chip_count.div_ceil(self.groups - 1) as f64;
+            if merged_load < MERGE_RENDER_LOAD {
+                self.groups -= 1;
+            }
+        }
     }
 }
 
