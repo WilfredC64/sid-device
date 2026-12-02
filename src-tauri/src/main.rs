@@ -372,8 +372,7 @@ fn create_system_tray(app: &AppHandle<Wry>, settings: &Arc<Mutex<Settings>>) {
 
     TrayIconBuilder::with_id("sid_device_tray_icon")
         .tooltip("SID Device")
-        .icon(tray_icon)
-        .icon_as_template(cfg!(target_os = "macos"))
+        .icon_templated(tray_icon)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_tray_icon_event({
